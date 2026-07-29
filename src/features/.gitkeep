@@ -1,0 +1,3 @@
+# Módulos por funcionalidad (feature-first).
+# Se agregarán en etapas posteriores: onboarding/, search/, media-detail/,
+# favorites/, watchlist/. Ver docs/development-plan.md.

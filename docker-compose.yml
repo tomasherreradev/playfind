@@ -1,0 +1,36 @@
+# MySQL para desarrollo local (OPCIONAL).
+#
+# En este proyecto usamos el MySQL/MariaDB que ya trae XAMPP (root sin
+# contraseña, puerto 3306), por lo que NO necesitás Docker. Este archivo queda
+# como alternativa si preferís levantar MySQL en un contenedor.
+#
+# La app Next.js se ejecuta directamente con `npm run dev` (fuera de Docker).
+#
+# Uso:
+#   docker compose up -d        # levantar la base de datos
+#   docker compose down         # detener
+#   docker compose down -v      # detener y borrar el volumen (datos)
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: playfinder-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-playfinder}
+      # root sin contraseña (para igualar el entorno de XAMPP en desarrollo).
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - playfinder_mysqldata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  playfinder_mysqldata:
+    name: playfinder_mysqldata

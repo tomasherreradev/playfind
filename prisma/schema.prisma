@@ -1,0 +1,321 @@
+// PlayFinder - Esquema de base de datos (MySQL 8 / MariaDB + Prisma)
+//
+// Principio de diseño: NO almacenamos el catálogo completo de TMDB.
+// Guardamos únicamente:
+//   - Cuentas/usuarios y sesiones (Auth.js).
+//   - Preferencias del usuario (plataformas seleccionadas).
+//   - Datos propios del usuario (favoritos, ver más tarde, vistos, actividad).
+//   - Caché temporal de respuestas externas (ExternalCache, con expiración).
+//   - Enlaces profundos verificados a plataformas externas.
+//
+// Los identificadores de TMDB (tmdbId, tmdbMovieProviderId, tmdbTvProviderId)
+// se guardan como referencias opcionales. NUNCA se inventan.
+//
+// Ver docs/database.md para el detalle de tablas, índices y estrategia de tests.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// Enums
+// =============================================================================
+
+/// Tipo de contenido. Unifica películas y series bajo un modelo común.
+enum MediaType {
+  MOVIE
+  TV
+}
+
+/// Estado de integración de una plataforma contra la fuente externa (TMDB).
+/// PENDING: todavía no verificada. MATCHED: coincidencia confirmada.
+/// MANUAL: cargada/verificada manualmente. UNAVAILABLE: no disponible en TMDB.
+enum ProviderIntegrationStatus {
+  PENDING
+  MATCHED
+  MANUAL
+  UNAVAILABLE
+}
+
+/// Acciones básicas de uso registradas en el historial de actividad.
+enum ViewingAction {
+  OPENED_DETAIL
+  OPENED_PROVIDER
+  MARKED_WATCHED
+  REMOVED_WATCHED
+  ADDED_FAVORITE
+  REMOVED_FAVORITE
+  ADDED_WATCHLIST
+  REMOVED_WATCHLIST
+}
+
+// =============================================================================
+// Usuarios y Auth.js
+// =============================================================================
+
+/// Usuario de la aplicación.
+/// - `email` se normaliza a minúsculas en la capa de aplicación.
+/// - `passwordHash` es opcional para permitir proveedores OAuth (Auth.js).
+///   Nunca se guardan contraseñas en texto plano.
+/// - `countryCode` (ISO 3166-1 alpha-2) inicia en "AR" y permite expansión.
+model User {
+  id                  String    @id @default(cuid())
+  email               String    @unique @db.VarChar(320)
+  emailVerified       DateTime?
+  passwordHash        String?   @db.VarChar(255)
+  displayName         String?   @db.VarChar(120)
+  image               String?   @db.VarChar(2048)
+  countryCode         String    @default("AR") @db.VarChar(2)
+  onboardingCompleted Boolean   @default(false)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  accounts          Account[]
+  sessions          Session[]
+  streamingProviders UserStreamingProvider[]
+  favorites         Favorite[]
+  watchlistItems    WatchlistItem[]
+  watchedItems      WatchedItem[]
+  activities        ViewingActivity[]
+
+  @@map("users")
+}
+
+/// Cuenta de proveedor de autenticación (Auth.js / PrismaAdapter).
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String  @db.VarChar(50)
+  provider          String  @db.VarChar(80)
+  providerAccountId String  @db.VarChar(191)
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String? @db.VarChar(50)
+  scope             String? @db.VarChar(255)
+  id_token          String? @db.Text
+  session_state     String? @db.VarChar(255)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+/// Sesión de usuario (Auth.js con estrategia de base de datos).
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @db.VarChar(255)
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// Token de verificación (Auth.js: verificación de email / magic links).
+model VerificationToken {
+  identifier String   @db.VarChar(191)
+  token      String   @unique @db.VarChar(191)
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// =============================================================================
+// Plataformas de streaming
+// =============================================================================
+
+/// Plataforma de streaming (proveedor).
+/// Los IDs de TMDB (`tmdbMovieProviderId`, `tmdbTvProviderId`) son OPCIONALES y
+/// se completan al verificar contra TMDB. `appScheme` queda null hasta disponer
+/// de información verificada. `websiteUrl` solo debe apuntar a páginas oficiales.
+model StreamingProvider {
+  id                 String                    @id @default(cuid())
+  slug               String                    @unique @db.VarChar(80)
+  name               String                    @db.VarChar(120)
+  normalizedName     String                    @db.VarChar(120)
+  tmdbMovieProviderId Int?
+  tmdbTvProviderId    Int?
+  logoPath           String?                   @db.VarChar(255)
+  websiteUrl         String?                   @db.VarChar(500)
+  appScheme          String?                   @db.VarChar(255)
+  isEnabled          Boolean                   @default(true)
+  integrationStatus  ProviderIntegrationStatus @default(PENDING)
+  displayOrder       Int
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
+
+  users     UserStreamingProvider[]
+  aliases   ProviderAlias[]
+  deepLinks ProviderDeepLink[]
+  activities ViewingActivity[]
+
+  @@index([normalizedName])
+  @@index([isEnabled, displayOrder])
+  @@map("streaming_providers")
+}
+
+/// Alias de una plataforma (nombres alternativos usados por TMDB / históricos).
+/// Se usan para matchear denominaciones externas con la plataforma interna.
+model ProviderAlias {
+  id              String   @id @default(cuid())
+  providerId      String
+  alias           String   @db.VarChar(120)
+  normalizedAlias String   @db.VarChar(120)
+  createdAt       DateTime @default(now())
+
+  provider StreamingProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, normalizedAlias])
+  @@index([normalizedAlias])
+  @@map("provider_aliases")
+}
+
+/// Plataformas seleccionadas por un usuario (relación N:M).
+model UserStreamingProvider {
+  userId     String
+  providerId String
+  createdAt  DateTime @default(now())
+
+  user     User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider StreamingProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@id([userId, providerId])
+  @@index([providerId])
+  @@map("user_streaming_providers")
+}
+
+// =============================================================================
+// Datos propios del usuario (favoritos, watchlist, vistos, actividad)
+// =============================================================================
+
+/// Títulos marcados como favoritos. Se guarda un snapshot mínimo (título/póster)
+/// para mostrar información básica si TMDB no responde. No se guarda la ficha.
+model Favorite {
+  id                 String    @id @default(cuid())
+  userId             String
+  tmdbId             Int
+  mediaType          MediaType
+  titleSnapshot      String    @db.VarChar(300)
+  posterPathSnapshot String?   @db.VarChar(255)
+  createdAt          DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tmdbId, mediaType])
+  @@index([userId, createdAt])
+  @@map("favorites")
+}
+
+/// Contenido guardado para ver más tarde.
+model WatchlistItem {
+  id                 String    @id @default(cuid())
+  userId             String
+  tmdbId             Int
+  mediaType          MediaType
+  titleSnapshot      String    @db.VarChar(300)
+  posterPathSnapshot String?   @db.VarChar(255)
+  createdAt          DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tmdbId, mediaType])
+  @@index([userId, createdAt])
+  @@map("watchlist_items")
+}
+
+/// Contenido marcado como visto por el usuario.
+model WatchedItem {
+  id                 String    @id @default(cuid())
+  userId             String
+  tmdbId             Int
+  mediaType          MediaType
+  titleSnapshot      String    @db.VarChar(300)
+  posterPathSnapshot String?   @db.VarChar(255)
+  watchedAt          DateTime  @default(now())
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tmdbId, mediaType])
+  @@index([userId, watchedAt])
+  @@map("watched_items")
+}
+
+/// Eventos básicos de uso. La relación con la plataforma es OPCIONAL y usa
+/// onDelete: SetNull: borrar una plataforma NO borra el historial del usuario,
+/// solo desvincula el proveedor (ver docs/database.md).
+model ViewingActivity {
+  id         String        @id @default(cuid())
+  userId     String
+  tmdbId     Int
+  mediaType  MediaType
+  action     ViewingAction
+  providerId String?
+  metadata   Json?
+  createdAt  DateTime      @default(now())
+
+  user     User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider StreamingProvider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([tmdbId, mediaType])
+  @@index([providerId])
+  @@map("viewing_activities")
+}
+
+// =============================================================================
+// Enlaces profundos y caché externa
+// =============================================================================
+
+/// Enlace verificado hacia un título dentro de una plataforma, por país.
+/// NO se inventan URLs: se cargan/verifican en etapas posteriores. Un tmdbId
+/// NO equivale al ID interno de Netflix/Disney+/Max/etc.
+model ProviderDeepLink {
+  id          String    @id @default(cuid())
+  tmdbId      Int
+  mediaType   MediaType
+  providerId  String
+  countryCode String    @default("AR") @db.VarChar(2)
+  webUrl      String    @db.VarChar(1000)
+  appUrl      String?   @db.VarChar(1000)
+  source      String    @db.VarChar(80)
+  isVerified  Boolean   @default(false)
+  verifiedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  provider StreamingProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@unique([tmdbId, mediaType, providerId, countryCode])
+  @@index([providerId, countryCode])
+  @@map("provider_deep_links")
+}
+
+/// Caché temporal de respuestas externas (TMDB u otras).
+/// `payload` es JSON. NUNCA se guardan tokens ni secretos en el payload.
+/// Inicialmente en MySQL; podría reemplazarse/complementarse con Redis.
+model ExternalCache {
+  id        String   @id @default(cuid())
+  cacheKey  String   @unique @db.VarChar(255)
+  namespace String   @db.VarChar(80)
+  payload   Json
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+  @@index([namespace, expiresAt])
+  @@map("external_cache")
+}
